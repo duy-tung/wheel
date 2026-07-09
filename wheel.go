@@ -1,0 +1,282 @@
+// Package wheel implements a hashed timing wheel scheduler designed for
+// millions of concurrently scheduled events, following the design in
+// SPEC.md (after Varghese & Lauck, "Hashed and Hierarchical Timing
+// Wheels", SOSP '87).
+//
+// Scheduling and cancellation are O(1). A single tick-tock goroutine
+// advances the wheel on jitter-corrected tick edges, gathers every event
+// due at a tick into batches, and hands the batches to a worker pool — the
+// hook that turns per-event work into batched work (e.g. one multi-row
+// database update per tick instead of one update per deal).
+package wheel
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type wheelState = int32
+
+const (
+	stateNew wheelState = iota
+	stateStarted
+	stateStopped
+)
+
+// Wheel is a hashed timing wheel. Create with New, then Start. All methods
+// are safe for concurrent use.
+type Wheel struct {
+	cfg  config
+	mask int64 // wheelSize - 1
+
+	startNanos int64 // set at Start; all tick math is int64 (SPEC.md §3.1)
+	tickNanos  int64
+
+	buckets     []bucket
+	currentTick atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   []*Timeout
+
+	exec  *executor
+	stats stats
+
+	state  atomic.Int32
+	stopCh chan struct{}
+	done   chan struct{}
+}
+
+// New creates a wheel with the given options. Call Start before scheduling.
+func New(opts ...Option) (*Wheel, error) {
+	cfg, err := newConfig(opts...)
+	if err != nil {
+		return nil, err
+	}
+	w := &Wheel{
+		cfg:       cfg,
+		mask:      cfg.wheelSize - 1,
+		tickNanos: int64(cfg.tickDuration),
+		buckets:   make([]bucket, cfg.wheelSize),
+		stopCh:    make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	handler := cfg.batchHandler
+	if handler == nil {
+		handler = defaultHandler(&w.stats.panics)
+	}
+	w.exec = newExecutor(cfg.workers, cfg.queueCapacity, handler, &w.stats.panics)
+	return w, nil
+}
+
+// Start launches the tick-tock goroutine. It is a no-op after the first
+// call.
+func (w *Wheel) Start() {
+	if !w.state.CompareAndSwap(stateNew, stateStarted) {
+		return
+	}
+	w.startNanos = w.cfg.clock().UnixNano()
+	go w.run()
+}
+
+// Stop halts ticking, rejects further scheduling, and drains the executor.
+// Pending (unfired) timeouts are left un-run; their count remains visible
+// in Stats. The context bounds how long Stop waits for in-flight batches.
+func (w *Wheel) Stop(ctx context.Context) error {
+	if w.state.CompareAndSwap(stateNew, stateStopped) {
+		w.exec.close()
+		close(w.done)
+		return nil
+	}
+	if !w.state.CompareAndSwap(stateStarted, stateStopped) {
+		<-w.done // another Stop already ran; wait for shutdown
+		return nil
+	}
+	close(w.stopCh)
+	drained := make(chan struct{})
+	go func() {
+		<-w.done // tick loop exited; nothing submits anymore
+		w.exec.close()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ScheduleAt schedules task to run at the absolute time at. Times in the
+// past fire on the next tick. O(1).
+func (w *Wheel) ScheduleAt(at time.Time, task func()) (*Timeout, error) {
+	if task == nil {
+		return nil, ErrNilTask
+	}
+	return w.schedule(at, 0, task, nil)
+}
+
+// ScheduleAfter schedules task to run after delay. O(1).
+func (w *Wheel) ScheduleAfter(delay time.Duration, task func()) (*Timeout, error) {
+	if task == nil {
+		return nil, ErrNilTask
+	}
+	return w.schedule(w.cfg.clock().Add(delay), 0, task, nil)
+}
+
+// ScheduleBatchAt schedules a payload-only timeout: when due, it is
+// delivered to the wheel's custom BatchHandler (required — see
+// WithBatchHandler) together with everything else due at that tick, so the
+// handler can apply the whole batch at once (e.g. one multi-row database
+// update). The handler reads the value back with Timeout.Payload.
+func (w *Wheel) ScheduleBatchAt(at time.Time, payload any) (*Timeout, error) {
+	if w.cfg.batchHandler == nil {
+		return nil, ErrNoBatchHandler
+	}
+	t, err := w.schedule(at, 0, nil, payload)
+	return t, err
+}
+
+// ScheduleBatchAfter is ScheduleBatchAt with a relative delay.
+func (w *Wheel) ScheduleBatchAfter(delay time.Duration, payload any) (*Timeout, error) {
+	return w.ScheduleBatchAt(w.cfg.clock().Add(delay), payload)
+}
+
+// ScheduleEvery schedules task to first run after delay and then at a
+// fixed rate every period. Period must be positive; periods shorter than
+// one tick effectively fire every tick. The returned Timeout stays Pending
+// until cancelled.
+func (w *Wheel) ScheduleEvery(delay, period time.Duration, task func()) (*Timeout, error) {
+	if period <= 0 {
+		return nil, ErrInvalidPeriod
+	}
+	if task == nil {
+		return nil, ErrNilTask
+	}
+	return w.schedule(w.cfg.clock().Add(delay), period, task, nil)
+}
+
+func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payload any) (*Timeout, error) {
+	switch w.state.Load() {
+	case stateNew:
+		return nil, ErrNotStarted
+	case stateStopped:
+		return nil, ErrStopped
+	}
+	t := &Timeout{wheel: w, task: task, payload: payload, period: period}
+	t.deadline.Store(at.UnixNano())
+	w.stats.scheduled.Add(1)
+	w.stats.pending.Add(1)
+	w.pendingMu.Lock()
+	w.pending = append(w.pending, t)
+	w.pendingMu.Unlock()
+	return t, nil
+}
+
+// Stats returns a snapshot of counters (the "admin API" surface).
+func (w *Wheel) Stats() Stats {
+	return w.stats.snapshot(w.currentTick.Load())
+}
+
+// run is the tick-tock loop: one iteration per tick edge. Tick edges are
+// absolute (startTime + tick*tickDuration), so a late tick shortens the
+// next wait instead of drifting — the jitter correction from SPEC.md §6.2.
+func (w *Wheel) run() {
+	defer close(w.done)
+	start := time.Unix(0, w.startNanos)
+	for {
+		tick := w.currentTick.Load() + 1
+		edge := start.Add(time.Duration(tick * w.tickNanos))
+		w.cfg.waitStrategy.WaitUntil(w.cfg.clock, edge)
+		select {
+		case <-w.stopCh:
+			return
+		default:
+		}
+		w.placePending(tick)
+		w.expireTick(tick)
+		w.currentTick.Store(tick)
+		w.stats.observeLag(w.cfg.clock().Sub(edge))
+	}
+}
+
+// placePending moves newly scheduled timeouts into their buckets. It runs
+// at the start of tick processing, before the tick's bucket expires, so a
+// timeout due now still fires this tick.
+func (w *Wheel) placePending(tick int64) {
+	w.pendingMu.Lock()
+	batch := w.pending
+	w.pending = nil
+	w.pendingMu.Unlock()
+	for _, t := range batch {
+		if t.State() != Pending { // cancelled before placement
+			continue
+		}
+		w.place(t, tick)
+	}
+}
+
+// place computes the timeout's slot. deadlineTicks is the tick whose edge
+// is >= the deadline (ceil); past deadlines clamp to the current tick.
+// rounds counts how many times the bucket is visited before it fires.
+func (w *Wheel) place(t *Timeout, tick int64) {
+	delay := t.deadline.Load() - w.startNanos
+	var deadlineTicks int64
+	if delay > 0 {
+		deadlineTicks = (delay + w.tickNanos - 1) / w.tickNanos
+	}
+	if deadlineTicks < tick {
+		deadlineTicks = tick
+	}
+	t.deadlineTicks = deadlineTicks
+	t.remainingRounds = (deadlineTicks - tick) / w.cfg.wheelSize
+	w.buckets[deadlineTicks&w.mask].add(t)
+}
+
+// expireTick fires every due timeout in the tick's bucket, gathers them
+// into batches of at most BatchSize, and submits the batches to the
+// executor — the "gather all tasks into a list, then pass the list to the
+// executor" step from the talk.
+func (w *Wheel) expireTick(tick int64) {
+	b := &w.buckets[tick&w.mask]
+	var due []*Timeout
+	var rearm []*Timeout
+	for t := b.head; t != nil; {
+		next := t.next
+		switch {
+		case t.State() == Cancelled:
+			b.remove(t) // reclaim cancelled nodes as their bucket comes due
+		case t.remainingRounds > 0:
+			t.remainingRounds--
+		default:
+			b.remove(t)
+			if t.period > 0 {
+				// Periodic: stays Pending, fires, and re-arms via the
+				// pending queue so placement math stays uniform.
+				w.stats.expired.Add(1)
+				t.deadline.Store(t.deadline.Load() + int64(t.period))
+				due = append(due, t)
+				rearm = append(rearm, t)
+			} else if t.expire() {
+				w.stats.expired.Add(1)
+				w.stats.pending.Add(-1)
+				due = append(due, t)
+			}
+		}
+		t = next
+	}
+	if len(rearm) > 0 {
+		w.pendingMu.Lock()
+		w.pending = append(w.pending, rearm...)
+		w.pendingMu.Unlock()
+	}
+	for len(due) > 0 {
+		n := len(due)
+		if n > w.cfg.batchSize {
+			n = w.cfg.batchSize
+		}
+		w.exec.submit(due[:n:n])
+		due = due[n:]
+	}
+}
