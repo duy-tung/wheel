@@ -2,6 +2,8 @@ package wheel
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,6 +66,37 @@ func TestPartitionedSpreadsAndFires(t *testing.T) {
 	}
 	if used < 2 {
 		t.Fatalf("keys hashed to %d partition(s), want spread across >= 2", used)
+	}
+}
+
+func TestPartitionedBatchPayloadByKey(t *testing.T) {
+	var delivered sync.Map
+	var count atomic.Int64
+	p := newTestPartitioned(t, 3, WithBatchHandler(func(batch []*Timeout) {
+		for _, to := range batch {
+			delivered.Store(to.Payload().(int), true)
+			count.Add(1)
+		}
+	}))
+	const n = 60
+	for i := 0; i < n; i++ {
+		key := "deal-" + string(rune('a'+i%7))
+		if _, err := p.ScheduleBatchAfterKey(key, 20*time.Millisecond, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, 5*time.Second, func() bool { return count.Load() == n })
+	for i := 0; i < n; i++ {
+		if _, ok := delivered.Load(i); !ok {
+			t.Fatalf("payload %d never delivered", i)
+		}
+	}
+}
+
+func TestPartitionedBatchRequiresHandler(t *testing.T) {
+	p := newTestPartitioned(t, 2)
+	if _, err := p.ScheduleBatchAfterKey("k", time.Second, 1); !errors.Is(err, ErrNoBatchHandler) {
+		t.Fatalf("got %v, want ErrNoBatchHandler", err)
 	}
 }
 

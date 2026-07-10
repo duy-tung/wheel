@@ -99,10 +99,23 @@ go test -bench . -run xxx ./...
 ```
 
 The unit suite covers placement math (including the >2³¹-tick overflow
-regression), cancel semantics, periodic re-arm, batch chunking, drift
-bounds, panic isolation, stop/drain, and partition routing. On a modest
-4-core VM, `BenchmarkExpire1M` schedules and fires one million
-same-deadline timers in ~300ms end-to-end.
+regression), cancel semantics, periodic re-arm and sub-tick period
+clamping, batch chunking, drift bounds, wait-strategy contracts, executor
+backpressure (blocked worker + full queue must stall, never drop),
+Stop's context bound, panic isolation for both default and custom
+handlers, and partition routing (including batch-payload routing by key).
+
+Benchmarks, with numbers from a modest 4-core VM:
+
+| Benchmark                  | Measures                            | Result |
+|----------------------------|-------------------------------------|--------|
+| `BenchmarkSchedule`        | O(1) schedule enqueue               | ~840 ns/op |
+| `BenchmarkCancel`          | O(1) cancel CAS                     | ~22 ns/op |
+| `BenchmarkPartitionedSchedule` | schedule via key-hashed partitions | ~250 ns/op |
+| `BenchmarkPeriodicFires`   | 10k re-arming guards, cost per fire | ~1 µs/fire |
+| `BenchmarkBatchSweep`      | same-instant spike via BatchHandler | 1M events in ~350ms |
+| `BenchmarkExpire1M`        | 1M same-deadline task timers        | ~300–400ms |
+| `integration.BenchmarkCaseStudyLifecycle` | full deal pipeline: CDC → start → stop → batched DB rows | ~218k deals/s, ~437k rows/s, ~786 rows/write |
 
 `integration/` replays the talk's case study end-to-end: deals start and
 stop within tolerance of their deadlines, an oversold deal is stopped the

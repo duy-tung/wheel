@@ -222,7 +222,7 @@ type Scheduler struct {
 }
 
 // NewScheduler builds and starts a scheduler.
-func NewScheduler(t *testing.T, db *MockDB, cfg SchedulerConfig) *Scheduler {
+func NewScheduler(t testing.TB, db *MockDB, cfg SchedulerConfig) *Scheduler {
 	t.Helper()
 	cfg.defaults()
 	s := &Scheduler{
@@ -414,8 +414,9 @@ func (s *Scheduler) guardTask(md *managedDeal) func() {
 // task-style timeouts (the oversold guards) just run.
 func (s *Scheduler) handleBatch(batch []*wheel.Timeout) {
 	var tasks []*wheel.Timeout
-	var accepted []Transition
+	var accepted, retries []Transition
 
+	now := time.Now()
 	s.mu.Lock()
 	for _, to := range batch {
 		tr, ok := to.Payload().(Transition)
@@ -424,16 +425,28 @@ func (s *Scheduler) handleBatch(batch []*wheel.Timeout) {
 			continue
 		}
 		d := s.deals[tr.DealID]
-		if d == nil || !allowed(d.status, tr.To) {
-			continue
+		switch {
+		case d == nil:
+		case allowed(d.status, tr.To):
+			d.status = tr.To
+			accepted = append(accepted, tr)
+		case tr.To == StatusEnded && d.status == StatusScheduled && !now.Before(d.SpecialTo):
+			// Same-tick batches run concurrently on different workers, so
+			// under heavy backlog an "ended" can be applied before its
+			// deal's "running". The running event is guaranteed in flight
+			// (start tick <= stop tick), so requeue the ended for the next
+			// tick rather than dropping it. The SpecialTo check drops
+			// stale ended events from a superseded schedule instead.
+			retries = append(retries, tr)
 		}
-		d.status = tr.To
-		accepted = append(accepted, tr)
 	}
 	s.mu.Unlock()
 
 	if len(accepted) > 0 {
 		s.db.ApplyBatch(accepted) // one round-trip for the whole batch
+	}
+	for _, tr := range retries {
+		_, _ = s.timers.batchAfter(tr.DealID, 0, tr) // error only at shutdown
 	}
 	for _, to := range tasks {
 		to.Run() // guards take s.mu themselves; must run outside the lock
@@ -458,7 +471,7 @@ func allowed(cur, to Status) bool {
 }
 
 // waitFor polls cond until it holds or the deadline passes.
-func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+func waitFor(t testing.TB, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
