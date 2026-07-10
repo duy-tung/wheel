@@ -98,8 +98,17 @@ go test -race ./...
 go test -bench . -run xxx ./...
 ```
 
-The suite covers placement math (including the >2³¹-tick overflow
+The unit suite covers placement math (including the >2³¹-tick overflow
 regression), cancel semantics, periodic re-arm, batch chunking, drift
 bounds, panic isolation, stop/drain, and partition routing. On a modest
 4-core VM, `BenchmarkExpire1M` schedules and fires one million
 same-deadline timers in ~300ms end-to-end.
+
+`integration/` replays the talk's case study end-to-end: deals start and
+stop within tolerance of their deadlines, an oversold deal is stopped the
+moment it sells out (and a late "ended" event can't downgrade it), a deal
+updated before running never fires on its old schedule, a 5k-deal
+same-instant spike is persisted in batched writes (~500 rows/write,
+~10k rows/s) with zero database scans, the same scenario passes in
+partitioned mode, and a mid-flight restart rebuilds from the in-memory
+snapshot without duplicating transitions.

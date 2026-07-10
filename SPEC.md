@@ -275,6 +275,23 @@ Tiki wired it:
   all fire.
 - **Partitioned**: same key → same partition; all partitions fire.
 - **Benchmarks**: schedule throughput and 1M-timer expiry sweep.
+- **Integration (`integration/`)**: end-to-end replays of the case study
+  against a miniature deal scheduler (in-memory store, CDC-style feed,
+  mock batched DB that counts writes and scans):
+  - deals start/stop on time — every transition lands in the DB within
+    tolerance of `special_from`/`special_to`, in order, exactly once;
+  - the oversold deal stops the moment sold ≥ quantity, long before
+    `special_to`, and a late "ended" event never downgrades it;
+  - updating a deal before it transfers to running cancels the old
+    schedule (no start at the old time, no duplicate rows);
+  - a same-instant spike of 5k deals (10k rows) is written in batched
+    round-trips (≥50 rows/write) at ≥2k rows/s with **zero** database
+    scans — mirroring the talk's ~10k rows/s metric;
+  - the same scenario passes in partitioned mode with work spread across
+    partitions;
+  - a restart mid-flight rebuilds from an in-memory snapshot and still
+    stops running deals at their original `special_to` without re-firing
+    starts.
 
 ## 9. Milestones
 

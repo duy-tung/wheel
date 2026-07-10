@@ -72,6 +72,18 @@ func (p *Partitioned) ScheduleAfterKey(key string, delay time.Duration, task fun
 	return p.Wheel(key).ScheduleAfter(delay, task)
 }
 
+// ScheduleBatchAtKey schedules a payload-only timeout on the partition
+// owning key. See Wheel.ScheduleBatchAt.
+func (p *Partitioned) ScheduleBatchAtKey(key string, at time.Time, payload any) (*Timeout, error) {
+	return p.Wheel(key).ScheduleBatchAt(at, payload)
+}
+
+// ScheduleBatchAfterKey schedules a payload-only timeout on the partition
+// owning key. See Wheel.ScheduleBatchAfter.
+func (p *Partitioned) ScheduleBatchAfterKey(key string, delay time.Duration, payload any) (*Timeout, error) {
+	return p.Wheel(key).ScheduleBatchAfter(delay, payload)
+}
+
 // ScheduleEveryKey schedules on the partition owning key. See Wheel.ScheduleEvery.
 func (p *Partitioned) ScheduleEveryKey(key string, delay, period time.Duration, task func()) (*Timeout, error) {
 	return p.Wheel(key).ScheduleEvery(delay, period, task)
