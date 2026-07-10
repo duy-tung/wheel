@@ -105,17 +105,23 @@ backpressure (blocked worker + full queue must stall, never drop),
 Stop's context bound, panic isolation for both default and custom
 handlers, and partition routing (including batch-payload routing by key).
 
-Benchmarks, with numbers from a modest 4-core VM:
+Benchmarks, with numbers from a modest 4-core VM (after the
+profile-driven optimization pass documented in
+[OPTIMIZATION.md](OPTIMIZATION.md): lock-free pending stack, pooled batch
+buffers, per-tick stats aggregation, inlined partition hash):
 
 | Benchmark                  | Measures                            | Result |
 |----------------------------|-------------------------------------|--------|
-| `BenchmarkSchedule`        | O(1) schedule enqueue               | ~840 ns/op |
+| `BenchmarkSchedule`        | O(1) schedule enqueue               | ~200 ns/op, 1 alloc (the `Timeout`) |
 | `BenchmarkCancel`          | O(1) cancel CAS                     | ~22 ns/op |
-| `BenchmarkPartitionedSchedule` | schedule via key-hashed partitions | ~250 ns/op |
-| `BenchmarkPeriodicFires`   | 10k re-arming guards, cost per fire | ~1 µs/fire |
-| `BenchmarkBatchSweep`      | same-instant spike via BatchHandler | 1M events in ~350ms |
-| `BenchmarkExpire1M`        | 1M same-deadline task timers        | ~300–400ms |
-| `integration.BenchmarkCaseStudyLifecycle` | full deal pipeline: CDC → start → stop → batched DB rows | ~218k deals/s, ~437k rows/s, ~786 rows/write |
+| `BenchmarkPartitionedSchedule` | schedule via key-hashed partitions | ~250–400 ns/op |
+| `BenchmarkPeriodicFires`   | saturation capacity of re-arming timers | reported as fires/s |
+| `BenchmarkBatchSweep`      | same-instant spike via BatchHandler | 1M events in ~160ms |
+| `BenchmarkExpire1M`        | 1M same-deadline task timers        | ~135ms |
+| `integration.BenchmarkCaseStudyLifecycle` | full deal pipeline: CDC → start → stop → batched DB rows | ~220k deals/s, ~440k rows/s |
+
+Note for custom `BatchHandler`s: batch slices are pooled and recycled
+after the handler returns — copy anything you retain.
 
 `integration/` replays the talk's case study end-to-end: deals start and
 stop within tolerance of their deadlines, an oversold deal is stopped the

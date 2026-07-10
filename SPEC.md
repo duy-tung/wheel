@@ -177,7 +177,10 @@ pw.Stop(ctx)
 - **Batch handler.** Default handler executes each timeout's own `task`
   function. A custom `BatchHandler` receives the whole due batch — this is
   where "update by batch to the database" plugs in (e.g. one multi-row
-  `UPDATE`/Kafka produce per batch instead of per deal).
+  `UPDATE`/Kafka produce per batch instead of per deal). Batch slices are
+  pooled and recycled after the handler returns (OPTIMIZATION.md O3):
+  handlers must copy anything they retain; retaining the `*Timeout` values
+  themselves is fine.
 - **Ordering.** Timers due at the same tick are delivered in scheduling
   order within a batch; batches for the same tick may run concurrently on
   different workers. No cross-tick ordering guarantee beyond tick order of
@@ -192,9 +195,10 @@ pw.Stop(ctx)
 ### 6.1 Types (all tick math is `int64` — the upstream bug fix, baked in)
 
 - `Wheel`: config, `startTime time.Time`, `buckets []bucket`, `mask int64`
-  (`wheelSize-1`), `currentTick atomic.Int64`, pending list (mutex-guarded
-  slice, swapped each tick to keep the hot path allocation-free),
-  `executor`, `stats`.
+  (`wheelSize-1`), `currentTick atomic.Int64`, pending queue (a lock-free
+  Treiber stack threaded through `Timeout.next`; the tick loop swaps the
+  head and reverses the chain to preserve scheduling order — see
+  OPTIMIZATION.md O1), `executor`, `stats`.
 - `bucket`: intrusive doubly-linked list of `*Timeout` (O(1) unlink on
   expire; no per-tick allocation).
 - `Timeout`: `deadlineTicks int64`, `remainingRounds int64`, `state

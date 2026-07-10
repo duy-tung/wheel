@@ -12,7 +12,6 @@ package wheel
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -37,8 +36,11 @@ type Wheel struct {
 	buckets     []bucket
 	currentTick atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   []*Timeout
+	// pendingHead is a Treiber stack of newly scheduled (and re-armed)
+	// timeouts threaded through Timeout.next, which is unused until the
+	// timeout is placed in a bucket. Multi-producer push, single consumer
+	// (the tick goroutine): no lock, no slice growth on the hot path.
+	pendingHead atomic.Pointer[Timeout]
 
 	exec  *executor
 	stats stats
@@ -66,7 +68,7 @@ func New(opts ...Option) (*Wheel, error) {
 	if handler == nil {
 		handler = defaultHandler(&w.stats.panics)
 	}
-	w.exec = newExecutor(cfg.workers, cfg.queueCapacity, handler, &w.stats.panics)
+	w.exec = newExecutor(cfg.workers, cfg.queueCapacity, cfg.batchSize, handler, &w.stats.panics)
 	return w, nil
 }
 
@@ -167,11 +169,20 @@ func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payloa
 	t := &Timeout{wheel: w, task: task, payload: payload, period: period}
 	t.deadline.Store(at.UnixNano())
 	w.stats.scheduled.Add(1)
-	w.stats.pending.Add(1)
-	w.pendingMu.Lock()
-	w.pending = append(w.pending, t)
-	w.pendingMu.Unlock()
+	w.pushPending(t)
 	return t, nil
+}
+
+// pushPending publishes a timeout to the tick goroutine. The CAS is the
+// happens-before edge covering the plain t.next write.
+func (w *Wheel) pushPending(t *Timeout) {
+	for {
+		head := w.pendingHead.Load()
+		t.next = head
+		if w.pendingHead.CompareAndSwap(head, t) {
+			return
+		}
+	}
 }
 
 // Stats returns a snapshot of counters (the "admin API" surface).
@@ -203,17 +214,23 @@ func (w *Wheel) run() {
 
 // placePending moves newly scheduled timeouts into their buckets. It runs
 // at the start of tick processing, before the tick's bucket expires, so a
-// timeout due now still fires this tick.
+// timeout due now still fires this tick. The stack pops LIFO, so the
+// chain is reversed first to preserve scheduling order within a tick.
 func (w *Wheel) placePending(tick int64) {
-	w.pendingMu.Lock()
-	batch := w.pending
-	w.pending = nil
-	w.pendingMu.Unlock()
-	for _, t := range batch {
-		if t.State() != Pending { // cancelled before placement
-			continue
+	var rev *Timeout
+	for t := w.pendingHead.Swap(nil); t != nil; {
+		next := t.next
+		t.next = rev
+		rev = t
+		t = next
+	}
+	for t := rev; t != nil; {
+		next := t.next
+		t.next = nil // bucket.add requires a clean node
+		if t.State() == Pending {
+			w.place(t, tick)
 		}
-		w.place(t, tick)
+		t = next
 	}
 }
 
@@ -240,8 +257,8 @@ func (w *Wheel) place(t *Timeout, tick int64) {
 // executor" step from the talk.
 func (w *Wheel) expireTick(tick int64) {
 	b := &w.buckets[tick&w.mask]
-	var due []*Timeout
-	var rearm []*Timeout
+	var expiredN, completedN int64
+	bp := w.exec.getBatch() // pooled, capacity BatchSize; submitted when full
 	for t := b.head; t != nil; {
 		next := t.next
 		switch {
@@ -253,30 +270,35 @@ func (w *Wheel) expireTick(tick int64) {
 			b.remove(t)
 			if t.period > 0 {
 				// Periodic: stays Pending, fires, and re-arms via the
-				// pending queue so placement math stays uniform.
-				w.stats.expired.Add(1)
+				// pending stack so placement math stays uniform.
+				expiredN++
 				t.deadline.Store(t.deadline.Load() + int64(t.period))
-				due = append(due, t)
-				rearm = append(rearm, t)
+				*bp = append(*bp, t)
+				if len(*bp) == w.cfg.batchSize {
+					w.exec.submit(bp)
+					bp = w.exec.getBatch()
+				}
+				w.pushPending(t)
 			} else if t.expire() {
-				w.stats.expired.Add(1)
-				w.stats.pending.Add(-1)
-				due = append(due, t)
+				expiredN++
+				completedN++
+				*bp = append(*bp, t)
+				if len(*bp) == w.cfg.batchSize {
+					w.exec.submit(bp)
+					bp = w.exec.getBatch()
+				}
 			}
 		}
 		t = next
 	}
-	if len(rearm) > 0 {
-		w.pendingMu.Lock()
-		w.pending = append(w.pending, rearm...)
-		w.pendingMu.Unlock()
+	if len(*bp) > 0 {
+		w.exec.submit(bp)
+	} else {
+		w.exec.putBatch(bp)
 	}
-	for len(due) > 0 {
-		n := len(due)
-		if n > w.cfg.batchSize {
-			n = w.cfg.batchSize
-		}
-		w.exec.submit(due[:n:n])
-		due = due[n:]
+	// Stats flush once per tick instead of once per timeout.
+	if expiredN > 0 {
+		w.stats.expired.Add(expiredN)
+		w.stats.completed.Add(completedN)
 	}
 }

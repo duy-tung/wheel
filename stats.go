@@ -21,9 +21,9 @@ type Stats struct {
 
 type stats struct {
 	scheduled atomicCounter
-	expired   atomicCounter
+	expired   atomicCounter // fires, including each periodic re-fire
 	cancelled atomicCounter
-	pending   atomicCounter
+	completed atomicCounter // one-shot timeouts that fired (terminal)
 	panics    atomicCounter
 	maxLagNs  atomicCounter
 }
@@ -39,11 +39,24 @@ func (s *stats) observeLag(lag time.Duration) {
 }
 
 func (s *stats) snapshot(currentTick int64) Stats {
+	scheduled := s.scheduled.Load()
+	cancelled := s.cancelled.Load()
+	completed := s.completed.Load()
+	// Pending is derived rather than maintained: a timeout leaves the
+	// pending population only by cancellation or by a terminal (one-shot)
+	// fire; periodic timeouts stay pending until cancelled. Deriving it
+	// saves a contended atomic on every schedule, cancel, and expiry. The
+	// three loads are not one atomic snapshot, so clamp transient
+	// negatives.
+	pending := scheduled - cancelled - completed
+	if pending < 0 {
+		pending = 0
+	}
 	return Stats{
-		Scheduled:   s.scheduled.Load(),
+		Scheduled:   scheduled,
 		Expired:     s.expired.Load(),
-		Cancelled:   s.cancelled.Load(),
-		Pending:     s.pending.Load(),
+		Cancelled:   cancelled,
+		Pending:     pending,
 		Panics:      s.panics.Load(),
 		CurrentTick: currentTick,
 		MaxLag:      time.Duration(s.maxLagNs.Load()),

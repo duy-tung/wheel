@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"time"
 )
 
@@ -57,9 +56,24 @@ func (p *Partitioned) Partitions() int { return len(p.wheels) }
 // Wheel returns the partition that owns key; the same key always maps to
 // the same partition.
 func (p *Partitioned) Wheel(key string) *Wheel {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(key))
-	return p.wheels[h.Sum64()%uint64(len(p.wheels))]
+	return p.wheels[fnv1a(key)%uint64(len(p.wheels))]
+}
+
+const (
+	fnvOffset64 = 14695981039346656037
+	fnvPrime64  = 1099511628211
+)
+
+// fnv1a is FNV-1a over the string bytes, identical to hash/fnv's 64a (a
+// test pins the equivalence, so routing stays stable) but inlinable and
+// free of the interface dispatch and []byte conversion on the hot path.
+func fnv1a(key string) uint64 {
+	h := uint64(fnvOffset64)
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= fnvPrime64
+	}
+	return h
 }
 
 // ScheduleAtKey schedules on the partition owning key. See Wheel.ScheduleAt.

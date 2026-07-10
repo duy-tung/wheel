@@ -85,7 +85,6 @@ func (t *Timeout) Cancel() bool {
 		return false
 	}
 	t.wheel.stats.cancelled.Add(1)
-	t.wheel.stats.pending.Add(-1)
 	return true
 }
 

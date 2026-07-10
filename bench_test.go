@@ -72,9 +72,11 @@ func BenchmarkPartitionedSchedule(b *testing.B) {
 	})
 }
 
-// BenchmarkPeriodicFires measures sustained fire throughput with 10k
-// periodic timers re-arming every 10ms — the oversold-guard workload from
-// the case study. ns/op is the cost per delivered fire.
+// BenchmarkPeriodicFires measures sustained fire capacity with re-arming
+// periodic timers — the oversold-guard workload from the case study. The
+// offered load (50k timers / 5ms period = 10M fires/s) deliberately
+// exceeds what the wheel can deliver, so ns/op reflects saturation
+// capacity rather than echoing the arrival rate.
 func BenchmarkPeriodicFires(b *testing.B) {
 	var fired atomic.Int64
 	w, err := New(
@@ -89,10 +91,10 @@ func BenchmarkPeriodicFires(b *testing.B) {
 	}
 	w.Start()
 	defer w.Stop(context.Background())
-	const timers = 10_000
+	const timers = 50_000
 	for i := 0; i < timers; i++ {
-		delay := time.Duration(i%10+1) * time.Millisecond // spread across ticks
-		if _, err := w.ScheduleEvery(delay, 10*time.Millisecond, func() { fired.Add(1) }); err != nil {
+		delay := time.Duration(i%5+1) * time.Millisecond // spread across ticks
+		if _, err := w.ScheduleEvery(delay, 5*time.Millisecond, func() { fired.Add(1) }); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -101,6 +103,7 @@ func BenchmarkPeriodicFires(b *testing.B) {
 	for fired.Load()-start < int64(b.N) {
 		time.Sleep(100 * time.Microsecond)
 	}
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "fires/s")
 }
 
 // BenchmarkBatchSweep measures the same-instant spike end to end through a

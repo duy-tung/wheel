@@ -36,6 +36,10 @@ var (
 // BatchSize entries. This is the batching hook: a custom handler can turn a
 // batch of due deals into a single multi-row database update or one Kafka
 // produce instead of per-event work.
+//
+// The batch slice is pooled and recycled after the handler returns: do not
+// retain it (or subslices of it) beyond the call — copy out anything you
+// keep. Retaining the *Timeout values themselves is fine.
 type BatchHandler func(batch []*Timeout)
 
 type config struct {
