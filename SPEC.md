@@ -214,11 +214,18 @@ pw.Stop(ctx)
 - **Stop** prevents new scheduling (returns `ErrStopped`), finishes the
   current tick, closes the executor, and waits for in-flight batches up to
   the context deadline. Every Stop call — concurrent or repeated — waits
-  for the full drain. Pending (unfired) timers are left un-run, reported
-  via `Stats`, and their memory is released once the drain completes. Do
-  not call Stop with an unbounded context from inside a task or handler
-  (the drain would wait for the very worker running it); a stopped wheel
-  cannot be restarted.
+  for the full drain. Stop interrupts the built-in wait strategies
+  mid-tick (custom strategies can opt in via `CancellableWaitStrategy`),
+  so shutdown does not wait out a long tick. Pending (unfired) timers are
+  left un-run, reported via `Stats`, and their memory is released once the
+  drain completes. Do not call Stop with an unbounded context from inside
+  a task or handler (the drain would wait for the very worker running it);
+  a stopped wheel cannot be restarted.
+- **Schedule racing Stop.** A `Schedule*` call concurrent with Stop either
+  returns `ErrStopped` (and the timeout will not run), or returns success
+  — in which case the timeout behaves like any other pending timer at
+  shutdown: it fires only if the final tick reaches it, and is otherwise
+  dropped and released. It is never silently pinned.
 
 ## 6. Internal design
 

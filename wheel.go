@@ -49,6 +49,11 @@ type Wheel struct {
 	exec  *executor
 	stats stats
 
+	// waitCancellable is cfg.waitStrategy's optional cancellable form,
+	// resolved once at construction; nil if the strategy doesn't support
+	// interruption.
+	waitCancellable CancellableWaitStrategy
+
 	state   atomic.Int32
 	stopCh  chan struct{}
 	done    chan struct{} // closed when the tick loop exits
@@ -70,6 +75,7 @@ func New(opts ...Option) (*Wheel, error) {
 		done:      make(chan struct{}),
 		drained:   make(chan struct{}),
 	}
+	w.waitCancellable, _ = cfg.waitStrategy.(CancellableWaitStrategy)
 	handler := cfg.batchHandler
 	if handler == nil {
 		handler = defaultHandler(&w.stats.panics)
@@ -193,8 +199,23 @@ func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payloa
 	}
 	t := &Timeout{wheel: w, task: task, payload: payload, period: period}
 	t.deadline.Store(at.UnixNano())
-	w.stats.scheduled.Add(1)
 	w.pushPending(t)
+	// Re-check state AFTER the push to close the race with Stop: without
+	// this, a push landing after Stop's releaseTimers would pin the
+	// timeout on a dead wheel's stack forever while reporting success.
+	// Seq-cst atomics give the dichotomy: if this load sees the running
+	// state, the push is ordered before Stop's cleanup sweep (which will
+	// collect it); if it sees stopped, we clean up ourselves.
+	if w.state.Load() == stateStopped {
+		// The final tick may already have fired it; if so, report success.
+		// Otherwise cancel it (so a concurrent final tick can't fire it
+		// either) and sweep the orphaned stack.
+		if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+			w.pendingHead.Swap(nil)
+			return nil, ErrStopped
+		}
+	}
+	w.stats.scheduled.Add(1)
 	return t, nil
 }
 
@@ -225,7 +246,11 @@ func (w *Wheel) run() {
 	for {
 		tick := w.currentTick.Load() + 1
 		edge := w.startTime.Add(time.Duration(tick * w.tickNanos))
-		w.cfg.waitStrategy.WaitUntil(w.cfg.clock, edge)
+		if w.waitCancellable != nil {
+			w.waitCancellable.WaitUntilCancellable(w.cfg.clock, edge, w.stopCh)
+		} else {
+			w.cfg.waitStrategy.WaitUntil(w.cfg.clock, edge)
+		}
 		select {
 		case <-w.stopCh:
 			return

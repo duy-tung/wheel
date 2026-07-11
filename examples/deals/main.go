@@ -36,15 +36,21 @@ type deal struct {
 
 	sold   atomic.Int64
 	status status
+	gen    int64 // schedule generation; bumped on every update
 
 	start, stop, guard *wheel.Timeout // active timeouts, replaced on update
 }
 
 // transition is the payload carried by batch-scheduled timeouts; the batch
-// handler turns a slice of these into one "multi-row UPDATE".
+// handler turns a slice of these into one "multi-row UPDATE". gen stamps
+// the schedule generation that armed it: Cancel cannot recall a timeout
+// already handed to the executor, so the handler drops transitions whose
+// generation no longer matches the deal's (a stale event from before an
+// update).
 type transition struct {
 	dealID string
 	to     status
+	gen    int64
 }
 
 // store is the in-memory deal set ("loading all deals to the memory").
@@ -77,29 +83,41 @@ func main() {
 	db := &batchDB{}
 
 	// The batch handler receives everything due at a tick: status
-	// transitions (payloads) are applied to the DB as one batched write;
-	// task-style timeouts (the oversold guards) just run.
+	// transitions (payloads) are validated against the store — stale
+	// generations are dropped — and the accepted ones are applied to the
+	// DB as one batched write; task-style timeouts (the oversold guards)
+	// run after the lock is released, since they take it themselves.
 	var w *wheel.Wheel
 	handler := func(batch []*wheel.Timeout) {
-		var trans []transition
-		for _, to := range batch {
-			if tr, ok := to.Payload().(transition); ok {
-				trans = append(trans, tr)
-			} else {
-				to.Run()
-			}
-		}
-		if len(trans) == 0 {
-			return
-		}
-		db.Apply(trans)
+		var tasks []*wheel.Timeout
+		var accepted []transition
 		st.mu.Lock()
-		for _, tr := range trans {
-			if d := st.deals[tr.dealID]; d != nil && d.status != statusOversold {
-				d.status = tr.to
+		for _, to := range batch {
+			tr, ok := to.Payload().(transition)
+			if !ok {
+				tasks = append(tasks, to)
+				continue
 			}
+			d := st.deals[tr.dealID]
+			if d == nil || tr.gen != d.gen {
+				continue // stale generation: event from a superseded schedule
+			}
+			// Oversold is terminal: the guard pre-sets it in memory, so
+			// its own payload still persists, but a late "ended" can't
+			// downgrade it.
+			if d.status == statusOversold && tr.to != statusOversold {
+				continue
+			}
+			d.status = tr.to
+			accepted = append(accepted, tr)
+		}
+		if len(accepted) > 0 {
+			db.Apply(accepted) // in-memory change + write stay atomic
 		}
 		st.mu.Unlock()
+		for _, to := range tasks {
+			to.Run()
+		}
 	}
 
 	var err error
@@ -198,7 +216,10 @@ func scheduleDeal(w *wheel.Wheel, st *store, d *deal) {
 	defer st.mu.Unlock()
 
 	if prev, ok := st.deals[d.ID]; ok {
-		// Update: drop the previous schedule, keep sales counters.
+		// Update: drop the previous schedule, keep sales counters, and
+		// bump the generation so any of the old schedule's events still in
+		// flight (Cancel cannot recall dispatched work) are dropped by the
+		// batch handler.
 		for _, to := range []*wheel.Timeout{prev.start, prev.stop, prev.guard} {
 			if to != nil {
 				to.Cancel()
@@ -206,24 +227,31 @@ func scheduleDeal(w *wheel.Wheel, st *store, d *deal) {
 		}
 		d.sold.Store(prev.sold.Load())
 		d.status = prev.status
+		d.gen = prev.gen + 1
 	}
 	st.deals[d.ID] = d
 
 	var err error
-	if d.start, err = w.ScheduleBatchAt(d.SpecialFrom, transition{d.ID, statusRunning}); err != nil {
+	if d.start, err = w.ScheduleBatchAt(d.SpecialFrom, transition{d.ID, statusRunning, d.gen}); err != nil {
 		panic(err)
 	}
-	if d.stop, err = w.ScheduleBatchAt(d.SpecialTo, transition{d.ID, statusEnded}); err != nil {
+	if d.stop, err = w.ScheduleBatchAt(d.SpecialTo, transition{d.ID, statusEnded, d.gen}); err != nil {
 		panic(err)
 	}
 
 	// Oversold guard: a periodic in-memory check (no polling worker, no DB
 	// scan) that stops the deal the tick it exceeds quantity, and cancels
-	// itself once the deal is finished. Timeout handles are read under
-	// st.mu, which scheduleDeal holds while assigning them.
+	// itself once the deal is finished or superseded. Timeout handles are
+	// read under st.mu, which scheduleDeal holds while assigning them.
 	guard := func() {
 		st.mu.Lock()
-		self, stop := d.guard, d.stop
+		if st.deals[d.ID] != d {
+			self := d.guard
+			st.mu.Unlock()
+			self.Cancel() // superseded by an update
+			return
+		}
+		self, stop, gen := d.guard, d.stop, d.gen
 		oversold := d.status == statusRunning && d.sold.Load() >= d.Quantity
 		finished := d.status == statusEnded || d.status == statusOversold
 		if oversold {
@@ -234,7 +262,7 @@ func scheduleDeal(w *wheel.Wheel, st *store, d *deal) {
 		case oversold:
 			self.Cancel()
 			stop.Cancel()
-			if _, err := w.ScheduleBatchAfter(0, transition{d.ID, statusOversold}); err != nil {
+			if _, err := w.ScheduleBatchAfter(0, transition{d.ID, statusOversold, gen}); err != nil {
 				panic(err)
 			}
 		case finished:

@@ -36,6 +36,53 @@ func TestWaitStrategiesReachDeadline(t *testing.T) {
 	}
 }
 
+// TestWaitStrategiesCancellable verifies every built-in strategy
+// implements the cancellable extension and honors it: a pre-closed cancel
+// returns immediately, a cancel mid-wait returns promptly, and without
+// cancellation the deadline contract still holds.
+func TestWaitStrategiesCancellable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		s    WaitStrategy
+	}{
+		{"sleep", Sleep()},
+		{"yield", Yield()},
+		{"busyspin", BusySpin()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs, ok := tc.s.(CancellableWaitStrategy)
+			if !ok {
+				t.Fatal("built-in strategy does not implement CancellableWaitStrategy")
+			}
+
+			closed := make(chan struct{})
+			close(closed)
+			start := time.Now()
+			cs.WaitUntilCancellable(time.Now, start.Add(10*time.Second), closed)
+			if took := time.Since(start); took > 100*time.Millisecond {
+				t.Fatalf("pre-closed cancel took %v, want immediate return", took)
+			}
+
+			cancel := make(chan struct{})
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				close(cancel)
+			}()
+			start = time.Now()
+			cs.WaitUntilCancellable(time.Now, start.Add(10*time.Second), cancel)
+			if took := time.Since(start); took > time.Second {
+				t.Fatalf("mid-wait cancel took %v, want prompt return", took)
+			}
+
+			deadline := time.Now().Add(20 * time.Millisecond)
+			cs.WaitUntilCancellable(time.Now, deadline, make(chan struct{}))
+			if now := time.Now(); now.Before(deadline) {
+				t.Fatalf("returned %v before deadline without cancellation", deadline.Sub(now))
+			}
+		})
+	}
+}
+
 // TestWaitStrategiesUseInjectedClock verifies strategies consult the
 // supplied clock rather than the wall clock, which is what makes the tick
 // loop's jitter correction testable and deterministic.

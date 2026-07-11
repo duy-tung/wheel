@@ -430,9 +430,9 @@ func TestConcurrentScheduleAndCancel(t *testing.T) {
 	if s.Scheduled != goroutines*perG {
 		t.Fatalf("scheduled = %d, want %d", s.Scheduled, goroutines*perG)
 	}
-	if fired.Load() != s.Expired {
-		t.Fatalf("fired = %d, expired = %d", fired.Load(), s.Expired)
-	}
+	// Expired counts hand-off to the executor, not task completion, so
+	// give in-flight batches time to run before comparing.
+	waitFor(t, 10*time.Second, func() bool { return fired.Load() == w.Stats().Expired })
 }
 
 func TestStopDrainsInFlight(t *testing.T) {
@@ -460,6 +460,58 @@ func TestStopDrainsInFlight(t *testing.T) {
 	}
 	if err := w.Stop(context.Background()); err != nil {
 		t.Fatalf("second Stop: %v", err)
+	}
+}
+
+// TestScheduleStopRace races schedulers against Stop: a Schedule that
+// lands after Stop's cleanup must either report ErrStopped or (if the
+// final tick fired it) succeed — and never pin a timeout on the stopped
+// wheel's pending stack.
+func TestScheduleStopRace(t *testing.T) {
+	for round := 0; round < 25; round++ {
+		w, err := New(WithTickDuration(time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Start()
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 200; j++ {
+					if _, err := w.ScheduleAfter(time.Hour, func() {}); errors.Is(err, ErrStopped) {
+						return
+					}
+				}
+			}()
+		}
+		if err := w.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		wg.Wait()
+		if w.pendingHead.Load() != nil {
+			t.Fatal("timeout pinned on a stopped wheel's pending stack")
+		}
+	}
+}
+
+// TestStopInterruptsTickWait pins that Stop does not have to wait out a
+// long tick: the built-in wait strategies are cancellable, so shutdown of
+// a wheel with a multi-second tick completes promptly.
+func TestStopInterruptsTickWait(t *testing.T) {
+	w, err := New(WithTickDuration(30 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Start()
+	time.Sleep(20 * time.Millisecond) // let the tick loop enter its wait
+	begin := time.Now()
+	if err := w.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if took := time.Since(begin); took > 2*time.Second {
+		t.Fatalf("Stop took %v; the tick wait was not interrupted", took)
 	}
 }
 

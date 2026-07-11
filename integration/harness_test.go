@@ -449,11 +449,16 @@ func (s *Scheduler) handleBatch(batch []*wheel.Timeout) {
 			retries = append(retries, tr)
 		}
 	}
-	s.mu.Unlock()
-
 	if len(accepted) > 0 {
+		// Persist while still holding s.mu so the in-memory status change
+		// and the DB write are atomic with respect to other workers —
+		// modelling the versioned transactional write a real system needs.
+		// Outside the lock, a later transition could persist before an
+		// earlier accepted one reached the DB.
 		s.db.ApplyBatch(accepted) // one round-trip for the whole batch
 	}
+	s.mu.Unlock()
+
 	for _, tr := range retries {
 		_, _ = s.timers.batchAfter(tr.DealID, 0, tr) // error only at shutdown
 	}
