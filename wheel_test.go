@@ -248,20 +248,85 @@ func TestInt64TickMathNoOverflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.startNanos = 0
 	const farTicks = int64(math.MaxInt32) + 12345 // > 2^31 ticks ≈ 24.8 days at 1ms
 	to := &Timeout{wheel: w}
 	to.deadline.Store(farTicks * int64(time.Millisecond))
-	w.place(to, 1)
-	if to.deadlineTicks != farTicks {
-		t.Fatalf("deadlineTicks = %d, want %d", to.deadlineTicks, farTicks)
+	w.place(to, 1, 0) // now = 0, so the full delay is farTicks ticks
+	want := farTicks + 1
+	if to.deadlineTicks != want {
+		t.Fatalf("deadlineTicks = %d, want %d", to.deadlineTicks, want)
 	}
-	wantRounds := (farTicks - 1) / 1024
+	wantRounds := farTicks / 1024
 	if to.remainingRounds != wantRounds {
 		t.Fatalf("remainingRounds = %d, want %d", to.remainingRounds, wantRounds)
 	}
-	if to.bucket != &w.buckets[farTicks&w.mask] {
+	if to.bucket != &w.buckets[want&w.mask] {
 		t.Fatal("timeout placed in wrong bucket")
+	}
+}
+
+// TestPlacementRelativeToNow pins the deadline-to-tick mapping: placement
+// anchors to the wall clock at placement time (not the wheel's start), so
+// prior clock adjustments and tick-loop backlog cannot skew the mapping.
+func TestPlacementRelativeToNow(t *testing.T) {
+	w, err := New(WithTickDuration(10*time.Millisecond), WithWheelSize(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const now = int64(5_000_000_000) // arbitrary wall-clock instant
+	cases := []struct {
+		name      string
+		delay     time.Duration
+		tick      int64
+		wantTicks int64
+	}{
+		{"due in 25ms rounds up", 25 * time.Millisecond, 100, 103},
+		{"due exactly on an edge", 30 * time.Millisecond, 100, 103},
+		{"due now clamps to current tick", 0, 100, 100},
+		{"overdue clamps to current tick", -time.Hour, 100, 100},
+		{"long horizon uses rounds", 10 * 640 * time.Millisecond, 7, 7 + 640},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			to := &Timeout{wheel: w}
+			to.deadline.Store(now + int64(tc.delay))
+			w.place(to, tc.tick, now)
+			if to.deadlineTicks != tc.wantTicks {
+				t.Fatalf("deadlineTicks = %d, want %d", to.deadlineTicks, tc.wantTicks)
+			}
+			if wantRounds := (tc.wantTicks - tc.tick) / 64; to.remainingRounds != wantRounds {
+				t.Fatalf("remainingRounds = %d, want %d", to.remainingRounds, wantRounds)
+			}
+		})
+	}
+}
+
+// TestStopReleasesTimers pins that shutdown drops the wheel's references
+// to unfired timeouts so they don't stay reachable through a stopped
+// (unrestartable) Wheel.
+func TestStopReleasesTimers(t *testing.T) {
+	w, err := New(WithTickDuration(5 * time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Start()
+	for i := 0; i < 100; i++ {
+		if _, err := w.ScheduleAfter(time.Hour, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Let at least one tick place the pending timeouts into buckets.
+	waitFor(t, 2*time.Second, func() bool { return w.Stats().CurrentTick > 0 })
+	if err := w.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if w.pendingHead.Load() != nil {
+		t.Fatal("pending stack not released after Stop")
+	}
+	for i := range w.buckets {
+		if w.buckets[i].head != nil {
+			t.Fatalf("bucket %d still holds timeouts after Stop", i)
+		}
 	}
 }
 

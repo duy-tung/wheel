@@ -30,8 +30,12 @@ type Wheel struct {
 	cfg  config
 	mask int64 // wheelSize - 1
 
-	startNanos int64 // set at Start; all tick math is int64 (SPEC.md §3.1)
-	tickNanos  int64
+	// startTime keeps Go's monotonic clock reading, so tick pacing is
+	// immune to wall-clock jumps; deadline-to-tick mapping happens at
+	// placement time against the current wall clock instead (see place).
+	// All tick math is int64 (SPEC.md §3.1).
+	startTime time.Time
+	tickNanos int64
 
 	buckets     []bucket
 	currentTick atomic.Int64
@@ -45,9 +49,10 @@ type Wheel struct {
 	exec  *executor
 	stats stats
 
-	state  atomic.Int32
-	stopCh chan struct{}
-	done   chan struct{}
+	state   atomic.Int32
+	stopCh  chan struct{}
+	done    chan struct{} // closed when the tick loop exits
+	drained chan struct{} // closed when the executor has fully drained
 }
 
 // New creates a wheel with the given options. Call Start before scheduling.
@@ -63,6 +68,7 @@ func New(opts ...Option) (*Wheel, error) {
 		buckets:   make([]bucket, cfg.wheelSize),
 		stopCh:    make(chan struct{}),
 		done:      make(chan struct{}),
+		drained:   make(chan struct{}),
 	}
 	handler := cfg.batchHandler
 	if handler == nil {
@@ -78,35 +84,54 @@ func (w *Wheel) Start() {
 	if !w.state.CompareAndSwap(stateNew, stateStarted) {
 		return
 	}
-	w.startNanos = w.cfg.clock().UnixNano()
+	w.startTime = w.cfg.clock()
 	go w.run()
 }
 
 // Stop halts ticking, rejects further scheduling, and drains the executor.
 // Pending (unfired) timeouts are left un-run; their count remains visible
-// in Stats. The context bounds how long Stop waits for in-flight batches.
+// in Stats, and their memory is released once the drain completes. The
+// context bounds how long Stop waits for in-flight batches. Every Stop
+// call — including concurrent and repeated ones — waits for the full
+// drain, not just tick-loop exit.
+//
+// Do not call Stop with an unbounded context from inside a task or
+// BatchHandler: the worker running the handler cannot exit while the
+// handler waits for it, so the drain would deadlock. Use a context with a
+// deadline there.
 func (w *Wheel) Stop(ctx context.Context) error {
 	if w.state.CompareAndSwap(stateNew, stateStopped) {
-		w.exec.close()
 		close(w.done)
-		return nil
-	}
-	if !w.state.CompareAndSwap(stateStarted, stateStopped) {
-		<-w.done // another Stop already ran; wait for shutdown
-		return nil
-	}
-	close(w.stopCh)
-	drained := make(chan struct{})
-	go func() {
-		<-w.done // tick loop exited; nothing submits anymore
 		w.exec.close()
-		close(drained)
-	}()
+		close(w.drained)
+		return nil
+	}
+	if w.state.CompareAndSwap(stateStarted, stateStopped) {
+		close(w.stopCh)
+		go func() {
+			<-w.done // tick loop exited; nothing submits anymore
+			w.exec.close()
+			w.releaseTimers()
+			close(w.drained)
+		}()
+	}
 	select {
-	case <-drained:
+	case <-w.drained:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// releaseTimers drops the wheel's references to unfired timeouts after
+// shutdown so they can be collected even while the stopped Wheel itself
+// stays referenced. Safe only once the tick loop has exited: buckets and
+// the pending stack are single-consumer structures owned by it, and
+// Cancel touches only the state word and stats.
+func (w *Wheel) releaseTimers() {
+	w.pendingHead.Store(nil)
+	for i := range w.buckets {
+		w.buckets[i] = bucket{}
 	}
 }
 
@@ -193,12 +218,13 @@ func (w *Wheel) Stats() Stats {
 // run is the tick-tock loop: one iteration per tick edge. Tick edges are
 // absolute (startTime + tick*tickDuration), so a late tick shortens the
 // next wait instead of drifting — the jitter correction from SPEC.md §6.2.
+// startTime retains its monotonic reading, so pacing is immune to
+// wall-clock jumps.
 func (w *Wheel) run() {
 	defer close(w.done)
-	start := time.Unix(0, w.startNanos)
 	for {
 		tick := w.currentTick.Load() + 1
-		edge := start.Add(time.Duration(tick * w.tickNanos))
+		edge := w.startTime.Add(time.Duration(tick * w.tickNanos))
 		w.cfg.waitStrategy.WaitUntil(w.cfg.clock, edge)
 		select {
 		case <-w.stopCh:
@@ -224,27 +250,31 @@ func (w *Wheel) placePending(tick int64) {
 		rev = t
 		t = next
 	}
+	if rev == nil {
+		return
+	}
+	nowNanos := w.cfg.clock().UnixNano() // one wall-clock sample per tick
 	for t := rev; t != nil; {
 		next := t.next
 		t.next = nil // bucket.add requires a clean node
 		if t.State() == Pending {
-			w.place(t, tick)
+			w.place(t, tick, nowNanos)
 		}
 		t = next
 	}
 }
 
-// place computes the timeout's slot. deadlineTicks is the tick whose edge
-// is >= the deadline (ceil); past deadlines clamp to the current tick.
-// rounds counts how many times the bucket is visited before it fires.
-func (w *Wheel) place(t *Timeout, tick int64) {
-	delay := t.deadline.Load() - w.startNanos
-	var deadlineTicks int64
-	if delay > 0 {
-		deadlineTicks = (delay + w.tickNanos - 1) / w.tickNanos
-	}
-	if deadlineTicks < tick {
-		deadlineTicks = tick
+// place computes the timeout's slot from its remaining wall-clock delay at
+// placement time: deadlineTicks = tick + ceil(delay/tickDuration), with
+// past deadlines clamping to the current tick. Anchoring to now rather
+// than the wheel's start time keeps deadline mapping correct across
+// wall-clock adjustments that happened before placement, and lets a
+// backlogged tick loop fire overdue timers immediately. rounds counts how
+// many times the bucket is visited before it fires.
+func (w *Wheel) place(t *Timeout, tick, nowNanos int64) {
+	deadlineTicks := tick
+	if delay := t.deadline.Load() - nowNanos; delay > 0 {
+		deadlineTicks = tick + (delay+w.tickNanos-1)/w.tickNanos
 	}
 	t.deadlineTicks = deadlineTicks
 	t.remainingRounds = (deadlineTicks - tick) / w.cfg.wheelSize

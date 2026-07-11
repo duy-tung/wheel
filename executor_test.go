@@ -78,10 +78,21 @@ func TestStopContextTimeout(t *testing.T) {
 		t.Fatalf("Stop = %v, want context.DeadlineExceeded", err)
 	}
 
-	close(release)
-	waitFor(t, 5*time.Second, func() bool {
-		return w.Stop(context.Background()) == nil
-	})
+	// A second Stop must wait for the FULL drain (not just tick-loop
+	// exit): released here, it must block until the stuck handler
+	// finishes, then return nil.
+	var handlerDone atomic.Bool
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		handlerDone.Store(true)
+		close(release)
+	}()
+	if err := w.Stop(context.Background()); err != nil {
+		t.Fatalf("second Stop = %v, want nil after drain", err)
+	}
+	if !handlerDone.Load() {
+		t.Fatal("second Stop returned before the executor drained")
+	}
 }
 
 // TestCustomHandlerPanicIsolated mirrors TestPanicRecovered for custom

@@ -62,9 +62,13 @@ together with `remainingRounds = d / wheelSize`. Each tick, the wheel
 expires every timer in the current bucket whose `remainingRounds == 0` and
 decrements the rest.
 
-Costs: **O(1)** insert and cancel, **O(1)** amortized per-tick processing —
-which is what makes millions of concurrently scheduled events feasible,
-versus O(log n) heaps or O(n) database scans.
+Costs: **O(1)** insert and cancel (insert is a CAS publish, so it retries
+under contention), and per-tick work proportional to newly arrived timers
+plus the occupants of the visited bucket — long-horizon timers are touched
+once per wheel revolution to decrement their rounds. Amortized over all
+ticks that is constant per timer, which is what makes millions of
+concurrently scheduled events feasible, versus O(log n) heaps or O(n)
+database scans.
 
 ### 3.1 Lessons from the Java library the talk used
 
@@ -92,7 +96,7 @@ The talk adopted `ifesdjeen/hashed-wheel-timer` and had to patch it:
 ```
                          ┌────────────────────────────────────────────┐
                          │                 Wheel                      │
-  Schedule/After/At ───▶ │  pending queue (lock-free-ish, mutexed)    │
+  Schedule/After/At ───▶ │  pending stack (lock-free Treiber)         │
   Cancel ──────────────▶ │  ┌──────────────────────────────────────┐  │
                          │  │ tick-tock goroutine                  │  │
                          │  │  1. wait strategy → next tick edge   │  │
@@ -184,11 +188,37 @@ pw.Stop(ctx)
 - **Ordering.** Timers due at the same tick are delivered in scheduling
   order within a batch; batches for the same tick may run concurrently on
   different workers. No cross-tick ordering guarantee beyond tick order of
-  hand-off.
+  hand-off — a later tick's handler can finish before an earlier tick's.
+  Keyed partitioning does not serialize a key either (each partition still
+  has multiple workers); per-key serialization is the application's job.
+- **Delivery semantics: at-most-once, in-process.** `Expired` means the
+  timeout was handed to the executor, not that its handler completed
+  successfully. `BatchHandler` returns no error and failed batches are not
+  retried; process death loses all pending timers. Durability, retries,
+  and idempotency belong to the application layer (see §10 and the
+  integration harness's generation tokens for the pattern).
+- **Cancel cannot recall in-flight work.** A timeout already handed to the
+  executor runs even if `Cancel` is called meanwhile (Cancel returns
+  false). Replacing a schedule therefore needs application-level
+  versioning — the integration harness stamps each payload with a schedule
+  generation and drops stale arrivals.
+- **Clock behavior.** Tick pacing uses Go's monotonic clock (immune to
+  wall-clock jumps); deadline→tick mapping is computed from the wall clock
+  at placement time. A wall-clock jump between placement and firing shifts
+  wall-clock deadlines by the jump amount, like any wall-clock timer.
+- **Backpressure trades lag for delivery.** A full executor queue blocks
+  the tick goroutine: nothing is dropped, but every subsequent timer goes
+  late (visible in `Stats.MaxLag`) until the executor catches up. The
+  "one tick + executor latency" resolution bound assumes the executor is
+  provisioned for the load.
 - **Stop** prevents new scheduling (returns `ErrStopped`), finishes the
   current tick, closes the executor, and waits for in-flight batches up to
-  the context deadline. Pending (unfired) timers are left un-run and
-  reported via `Stats`.
+  the context deadline. Every Stop call — concurrent or repeated — waits
+  for the full drain. Pending (unfired) timers are left un-run, reported
+  via `Stats`, and their memory is released once the drain completes. Do
+  not call Stop with an unbounded context from inside a task or handler
+  (the drain would wait for the very worker running it); a stopped wheel
+  cannot be restarted.
 
 ## 6. Internal design
 

@@ -33,9 +33,14 @@ const (
 )
 
 // Transition is one status change, carried as the wheel batch payload.
+// Gen is the deal's schedule generation at the time the transition was
+// armed: Cancel cannot recall a timeout already handed to the executor,
+// so an update that replaces a deal's schedule bumps the generation and
+// handleBatch drops in-flight transitions from the superseded one.
 type Transition struct {
 	DealID string
 	To     Status
+	Gen    int64
 }
 
 // AppliedTransition is a Transition as recorded by the database, stamped
@@ -127,6 +132,7 @@ type managedDeal struct {
 	Deal
 	sold   atomic.Int64
 	status Status
+	gen    int64 // schedule generation; bumped by every re-arm
 
 	start, stop, guard *wheel.Timeout
 }
@@ -352,6 +358,7 @@ func (s *Scheduler) arm(snap DealSnapshot) {
 		prev.cancelTimers()
 		md.status = prev.status // an update keeps runtime state
 		md.sold.Store(prev.sold.Load())
+		md.gen = prev.gen + 1 // invalidate the old schedule's in-flight events
 	}
 	s.deals[md.ID] = md
 
@@ -361,12 +368,12 @@ func (s *Scheduler) arm(snap DealSnapshot) {
 	}
 	var err error
 	if md.status == StatusScheduled {
-		md.start, err = s.timers.batchAt(md.ID, md.SpecialFrom, Transition{md.ID, StatusRunning})
+		md.start, err = s.timers.batchAt(md.ID, md.SpecialFrom, Transition{md.ID, StatusRunning, md.gen})
 		if err != nil {
 			panic(err)
 		}
 	}
-	md.stop, err = s.timers.batchAt(md.ID, md.SpecialTo, Transition{md.ID, StatusEnded})
+	md.stop, err = s.timers.batchAt(md.ID, md.SpecialTo, Transition{md.ID, StatusEnded, md.gen})
 	if err != nil {
 		panic(err)
 	}
@@ -388,6 +395,7 @@ func (s *Scheduler) guardTask(md *managedDeal) func() {
 			s.mu.Unlock()
 			return // superseded by an update; timers already cancelled
 		}
+		gen := md.gen
 		self, stop := md.guard, md.stop
 		oversold := md.status == StatusRunning && md.sold.Load() >= md.Quantity
 		finished := md.status == StatusEnded || md.status == StatusOversold
@@ -401,7 +409,7 @@ func (s *Scheduler) guardTask(md *managedDeal) func() {
 			stop.Cancel()
 			// Persist the oversold stop via the batch path; ignore the
 			// error a concurrent shutdown would produce.
-			_, _ = s.timers.batchAfter(md.ID, 0, Transition{md.ID, StatusOversold})
+			_, _ = s.timers.batchAfter(md.ID, 0, Transition{md.ID, StatusOversold, gen})
 		case finished:
 			self.Cancel()
 		}
@@ -416,7 +424,6 @@ func (s *Scheduler) handleBatch(batch []*wheel.Timeout) {
 	var tasks []*wheel.Timeout
 	var accepted, retries []Transition
 
-	now := time.Now()
 	s.mu.Lock()
 	for _, to := range batch {
 		tr, ok := to.Payload().(Transition)
@@ -426,17 +433,19 @@ func (s *Scheduler) handleBatch(batch []*wheel.Timeout) {
 		}
 		d := s.deals[tr.DealID]
 		switch {
-		case d == nil:
+		case d == nil || tr.Gen != d.gen:
+			// Stale: Cancel cannot recall a timeout already handed to the
+			// executor, so a transition armed under a superseded schedule
+			// can still arrive here. The generation mismatch drops it.
 		case allowed(d.status, tr.To):
 			d.status = tr.To
 			accepted = append(accepted, tr)
-		case tr.To == StatusEnded && d.status == StatusScheduled && !now.Before(d.SpecialTo):
+		case tr.To == StatusEnded && d.status == StatusScheduled:
 			// Same-tick batches run concurrently on different workers, so
 			// under heavy backlog an "ended" can be applied before its
-			// deal's "running". The running event is guaranteed in flight
-			// (start tick <= stop tick), so requeue the ended for the next
-			// tick rather than dropping it. The SpecialTo check drops
-			// stale ended events from a superseded schedule instead.
+			// deal's "running". The running event of the same generation is
+			// guaranteed in flight (start tick <= stop tick), so requeue
+			// the ended for the next tick rather than dropping it.
 			retries = append(retries, tr)
 		}
 	}
