@@ -85,22 +85,32 @@ func (t *Timeout) Run() {
 // The bucket node is unlinked (and memory reclaimed) when its bucket next
 // expires — the classic hashed-wheel trade-off.
 //
-// For periodic timeouts, an occurrence already committed to the executor
-// may still run once after Cancel returns; no occurrence is committed
-// after it. Cancel spins through the few-instruction window in which the
-// tick goroutine marks a periodic occurrence (state transiently Expired),
-// so it always succeeds in stopping a live periodic timeout.
+// For periodic timeouts, a successful Cancel prevents any NEW occurrence
+// from being committed to the executor; occurrences already committed may
+// still run — under executor backlog more than one can be outstanding.
+// Cancel spins through the few-instruction window in which the tick
+// goroutine commits an occurrence (state transiently Expired), so it
+// always succeeds in stopping a live periodic timeout. The loop branches
+// on a freshly loaded state each iteration: a failed CAS re-inspects
+// rather than concluding, so a commit/restore interleaved between load
+// and CAS cannot make Cancel spuriously return false.
 func (t *Timeout) Cancel() bool {
 	for {
-		if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
-			t.wheel.stats.cancelled.Add(1)
-			return true
+		switch State(t.state.Load()) {
+		case Pending:
+			if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+				t.wheel.stats.cancelled.Add(1)
+				return true
+			}
+			// State changed between the load and the CAS; re-inspect.
+		case Expired:
+			if t.period == 0 {
+				return false // one-shot: terminal
+			}
+			runtime.Gosched() // periodic mid-commit; restored immediately
+		default: // Cancelled
+			return false
 		}
-		if t.period > 0 && State(t.state.Load()) == Expired {
-			runtime.Gosched() // mid-commit marker; restored immediately
-			continue
-		}
-		return false
 	}
 }
 

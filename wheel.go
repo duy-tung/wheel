@@ -209,28 +209,40 @@ func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payloa
 	// state, the push is ordered before Stop's cleanup sweep (which will
 	// collect it); if it sees stopped, we clean up ourselves.
 	if w.state.Load() == stateStopped {
+		// Branch on a freshly loaded state each iteration (as Cancel
+		// does): a failed CAS means the state changed and must be
+		// re-inspected, never that we can conclude — otherwise a periodic
+		// commit/restore interleaving could return success with a handle
+		// that was meant to be cancelled.
+	cleanup:
 		for {
-			if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+			switch State(t.state.Load()) {
+			case Pending:
+				if !t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+					continue // state changed under us; re-inspect
+				}
 				if t.period > 0 && t.deadline.Load() != deadlineNanos {
 					// The final tick already committed an occurrence (the
 					// deadline only moves on commit, and our Cancelled
 					// state blocks further ones): report success with the
 					// now-cancelled handle, like a fired one-shot.
 					w.stats.cancelled.Add(1)
-					break
+					break cleanup
 				}
 				// Never fired and now cancelled: a concurrent final tick
 				// can't fire it either. Sweep the orphaned stack.
 				w.pendingHead.Swap(nil)
 				return nil, ErrStopped
-			}
-			if t.period > 0 && State(t.state.Load()) == Expired {
+			case Expired:
+				if t.period == 0 {
+					break cleanup // one-shot already fired: report success
+				}
 				// Mid-commit on the final tick; the marker is restored
 				// within a few instructions.
 				runtime.Gosched()
-				continue
+			default: // Cancelled: unreachable — we hold the only handle
+				break cleanup
 			}
-			break // one-shot already fired: report success
 		}
 	}
 	w.stats.scheduled.Add(1)

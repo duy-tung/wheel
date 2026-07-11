@@ -199,14 +199,16 @@ pw.Stop(ctx)
   integration harness's generation tokens for the pattern).
 - **Cancel cannot recall in-flight work.** A timeout already handed to the
   executor runs even if `Cancel` is called meanwhile (for one-shots Cancel
-  then returns false; for periodics the in-flight occurrence may run once,
-  and none after). Each periodic occurrence is CAS-arbitrated against
-  Cancel in the tick loop, so a Cancel that wins prevents that occurrence
-  entirely — the same arbitration makes `ErrStopped` from a
-  Schedule-racing-Stop authoritative: ErrStopped means the timeout never
-  fired and never will. Replacing a schedule still needs
-  application-level versioning — the integration harness stamps each
-  payload with a schedule generation and drops stale arrivals.
+  then returns false). For periodics, a successful Cancel prevents any NEW
+  occurrence commit, but occurrences already committed to executor batches
+  may still run — under executor backlog more than one can be outstanding.
+  Each periodic occurrence is CAS-arbitrated against Cancel in the tick
+  loop, so a Cancel that wins prevents that occurrence entirely — the same
+  arbitration makes `ErrStopped` from a Schedule-racing-Stop
+  authoritative: ErrStopped means the timeout never fired and never will.
+  Replacing a schedule still needs application-level versioning — the
+  integration harness stamps each payload with a schedule generation and
+  drops stale arrivals.
 - **Clock behavior.** Tick pacing uses Go's monotonic clock (immune to
   wall-clock jumps); deadline→tick mapping is computed from the wall clock
   at placement time. A wall-clock jump between placement and firing shifts
