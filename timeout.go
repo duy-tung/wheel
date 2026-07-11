@@ -1,6 +1,7 @@
 package wheel
 
 import (
+	"runtime"
 	"sync/atomic"
 	"time"
 )
@@ -53,7 +54,10 @@ type Timeout struct {
 	state atomic.Int32
 }
 
-// State reports the current lifecycle state.
+// State reports the current lifecycle state. Periodic timeouts stay
+// Pending across occurrences until cancelled, but may transiently read
+// Expired for the few instructions in which the tick goroutine commits an
+// occurrence to the executor.
 func (t *Timeout) State() State { return State(t.state.Load()) }
 
 // Deadline returns the absolute time the timeout is due. For periodic
@@ -80,12 +84,24 @@ func (t *Timeout) Run() {
 // timeout from Pending; false if it had already expired or been cancelled.
 // The bucket node is unlinked (and memory reclaimed) when its bucket next
 // expires — the classic hashed-wheel trade-off.
+//
+// For periodic timeouts, an occurrence already committed to the executor
+// may still run once after Cancel returns; no occurrence is committed
+// after it. Cancel spins through the few-instruction window in which the
+// tick goroutine marks a periodic occurrence (state transiently Expired),
+// so it always succeeds in stopping a live periodic timeout.
 func (t *Timeout) Cancel() bool {
-	if !t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+	for {
+		if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+			t.wheel.stats.cancelled.Add(1)
+			return true
+		}
+		if t.period > 0 && State(t.state.Load()) == Expired {
+			runtime.Gosched() // mid-commit marker; restored immediately
+			continue
+		}
 		return false
 	}
-	t.wheel.stats.cancelled.Add(1)
-	return true
 }
 
 // expire transitions Pending -> Expired. Called only by the tick goroutine.

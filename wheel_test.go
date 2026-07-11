@@ -496,6 +496,61 @@ func TestScheduleStopRace(t *testing.T) {
 	}
 }
 
+// TestScheduleEveryStopRace is the periodic counterpart of
+// TestScheduleStopRace: a ScheduleEvery that returns ErrStopped must never
+// have fired — unlike one-shots, periodic occurrences have no terminal
+// state, so this exercises the CAS-arbitrated occurrence commit and the
+// advanced-deadline "already fired" disambiguation.
+func TestScheduleEveryStopRace(t *testing.T) {
+	type rec struct {
+		fired atomic.Bool
+	}
+	for round := 0; round < 25; round++ {
+		w, err := New(WithTickDuration(time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Start()
+		var mu sync.Mutex
+		var rejected []*rec // schedules that returned ErrStopped
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 100; j++ {
+					r := &rec{}
+					// Zero delay: due on the very next tick, maximizing
+					// overlap with the final tick during Stop.
+					_, err := w.ScheduleEvery(0, time.Millisecond, func() { r.fired.Store(true) })
+					if errors.Is(err, ErrStopped) {
+						mu.Lock()
+						rejected = append(rejected, r)
+						mu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		if err := w.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		wg.Wait()
+		// Stop returned => executor drained; nothing can fire anymore.
+		mu.Lock()
+		for _, r := range rejected {
+			if r.fired.Load() {
+				mu.Unlock()
+				t.Fatal("periodic task fired although ScheduleEvery returned ErrStopped")
+			}
+		}
+		mu.Unlock()
+		if w.pendingHead.Load() != nil {
+			t.Fatal("timeout pinned on a stopped wheel's pending stack")
+		}
+	}
+}
+
 // TestStopInterruptsTickWait pins that Stop does not have to wait out a
 // long tick: the built-in wait strategies are cancellable, so shutdown of
 // a wheel with a multi-second tick completes promptly.

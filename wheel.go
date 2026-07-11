@@ -12,6 +12,7 @@ package wheel
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"time"
 )
@@ -198,7 +199,8 @@ func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payloa
 		return nil, ErrStopped
 	}
 	t := &Timeout{wheel: w, task: task, payload: payload, period: period}
-	t.deadline.Store(at.UnixNano())
+	deadlineNanos := at.UnixNano()
+	t.deadline.Store(deadlineNanos)
 	w.pushPending(t)
 	// Re-check state AFTER the push to close the race with Stop: without
 	// this, a push landing after Stop's releaseTimers would pin the
@@ -207,12 +209,28 @@ func (w *Wheel) schedule(at time.Time, period time.Duration, task func(), payloa
 	// state, the push is ordered before Stop's cleanup sweep (which will
 	// collect it); if it sees stopped, we clean up ourselves.
 	if w.state.Load() == stateStopped {
-		// The final tick may already have fired it; if so, report success.
-		// Otherwise cancel it (so a concurrent final tick can't fire it
-		// either) and sweep the orphaned stack.
-		if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
-			w.pendingHead.Swap(nil)
-			return nil, ErrStopped
+		for {
+			if t.state.CompareAndSwap(int32(Pending), int32(Cancelled)) {
+				if t.period > 0 && t.deadline.Load() != deadlineNanos {
+					// The final tick already committed an occurrence (the
+					// deadline only moves on commit, and our Cancelled
+					// state blocks further ones): report success with the
+					// now-cancelled handle, like a fired one-shot.
+					w.stats.cancelled.Add(1)
+					break
+				}
+				// Never fired and now cancelled: a concurrent final tick
+				// can't fire it either. Sweep the orphaned stack.
+				w.pendingHead.Swap(nil)
+				return nil, ErrStopped
+			}
+			if t.period > 0 && State(t.state.Load()) == Expired {
+				// Mid-commit on the final tick; the marker is restored
+				// within a few instructions.
+				runtime.Gosched()
+				continue
+			}
+			break // one-shot already fired: report success
 		}
 	}
 	w.stats.scheduled.Add(1)
@@ -324,16 +342,25 @@ func (w *Wheel) expireTick(tick int64) {
 		default:
 			b.remove(t)
 			if t.period > 0 {
-				// Periodic: stays Pending, fires, and re-arms via the
-				// pending stack so placement math stays uniform.
+				// Periodic: each occurrence is arbitrated by the same CAS
+				// one-shots use, so a Cancel that lands first prevents the
+				// fire. The state is restored to Pending as soon as the
+				// occurrence is committed (deadline advanced + batched);
+				// Cancel spins through that tiny Expired window. The
+				// advanced deadline doubles as the "fired at least once"
+				// marker the schedule-vs-Stop path needs.
+				if !t.state.CompareAndSwap(int32(Pending), int32(Expired)) {
+					break // cancelled since the top-of-loop check; drop
+				}
 				expiredN++
 				t.deadline.Store(t.deadline.Load() + int64(t.period))
 				*bp = append(*bp, t)
+				t.state.Store(int32(Pending))
+				w.pushPending(t)
 				if len(*bp) == w.cfg.batchSize {
 					w.exec.submit(bp)
 					bp = w.exec.getBatch()
 				}
-				w.pushPending(t)
 			} else if t.expire() {
 				expiredN++
 				completedN++
